@@ -1,0 +1,7 @@
+# Run outputs (journal + audit) — regenerated on every run.
+output/
+# Python bytecode.
+__pycache__/
+*.pyc
+# Release zips built locally.
+*.zip
