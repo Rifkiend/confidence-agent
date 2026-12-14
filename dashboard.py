@@ -59,6 +59,25 @@ FIELD_LABELS = {
     "date": "Date",
 }
 
+# One status lifecycle for every row. The key is stored with a short
+# detail line; the label, summary wording, and marker color all come
+# from this table so the column and the summary can never disagree.
+# The summary order puts finished work first, then work that still
+# needs a person, then the exceptions a handover must call out.
+STATUS_INFO = {
+    "waiting": ("Waiting to run", "ink"),
+    "waiting-review": ("Needs you", "amber"),
+    "entered": ("Entered", "green"),
+    "fixed": ("Fixed and entered", "green"),
+    "rejected": ("Rejected", "red"),
+    "failed": ("Failed", "red"),
+    "escalated": ("Blocked", "red"),
+}
+STATUS_SUMMARY_ORDER = (
+    "entered", "fixed", "waiting-review", "waiting",
+    "rejected", "failed", "escalated",
+)
+
 CSS = """
 * { box-sizing: border-box; }
 body { margin: 0; background: #E9E9E7; color: #222222;
@@ -92,6 +111,18 @@ th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid #D8D8D4;
 th { color: #1E3A5F; font-weight: 600; }
 td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 ul.reasons { margin: 4px 0 0; padding-left: 18px; list-style: square; }
+.status-summary { margin: 0 0 12px; }
+.status-count { white-space: nowrap; }
+.status-cell { min-width: 168px; }
+.status-marker { display: inline-block; width: 10px; height: 10px;
+  margin-right: 7px; vertical-align: -1px; }
+.status-marker.ink { background: #1E3A5F; }
+.status-marker.amber { background: #9A6B0F; }
+.status-marker.green { background: #2E6B4F; }
+.status-marker.red { background: #A63A2B; }
+.status-label { font-weight: 650; }
+.status-detail { display: block; margin: 2px 0 0 17px; color: #5A5A55;
+  font-size: 13px; line-height: 1.4; }
 .queue-item { border-left: 4px solid #9A6B0F; border-bottom: 1px solid #D8D8D4;
   padding: 12px 0 14px 16px; margin-bottom: 14px; }
 .queue-item.done { border-left-color: #2E6B4F; }
@@ -130,6 +161,44 @@ def load_csv(path):
 def total_of(row):
     value = parse_decimal(row.get("total", ""))
     return value if value is not None else Decimal("0")
+
+
+def retry_phrase(attempts):
+    retries = max(0, int(attempts or 1) - 1)
+    if retries == 1:
+        return "after 1 retry"
+    if retries > 1:
+        return "after %s retries" % retries
+    return ""
+
+
+def entered_detail(attempts, actor):
+    retry = retry_phrase(attempts)
+    if actor == "bot":
+        return "Entered by the bot %s" % retry if retry else "Entered by the bot"
+    return "Approved by you, entered %s" % retry if retry else "Approved by you"
+
+
+def corrected_detail(changed, attempts):
+    labels = [FIELD_LABELS[name].lower() for name in FIX_FIELDS if name in changed]
+    if len(labels) == 1:
+        fields = labels[0]
+    elif len(labels) == 2:
+        fields = "%s and %s" % tuple(labels)
+    else:
+        fields = "%s, and %s" % (", ".join(labels[:-1]), labels[-1])
+    detail = "%s corrected by you" % fields.capitalize()
+    retry = retry_phrase(attempts)
+    if retry:
+        detail += ", entered %s" % retry
+    return detail
+
+
+def sentence_detail(text):
+    text = str(text or "").strip()
+    if text:
+        return text[0].upper() + text[1:]
+    return text
 
 
 class DashboardState:
@@ -173,13 +242,13 @@ class DashboardState:
                                 row_no=item["row_no"], score=item["score"],
                                 decision=item["decision"], failed=failed)
             if item["decision"] == "auto":
-                self.status[item["row_no"]] = ("waiting", "Waiting to run")
+                self.status[item["row_no"]] = ("waiting", "Ready for the bot")
             elif item["decision"] == "review":
-                self.status[item["row_no"]] = ("waiting-review", "Needs you")
+                self.status[item["row_no"]] = ("waiting-review", "Bot runs first")
             else:
                 reason = "; ".join(c["detail"] for c in item["checks"]
                                    if not c["passed"])
-                self.status[item["row_no"]] = ("escalated", "Blocked, needs a person")
+                self.status[item["row_no"]] = ("escalated", "Needs a person")
                 self.escalated.append({
                     "row_no": item["row_no"],
                     "order_id": item["row"].get("order_id", ""),
@@ -221,15 +290,20 @@ class DashboardState:
                                     attempts=result["attempts"],
                                     reason=result["reason"])
                 if result["status"] == "accepted":
-                    self.status[item["row_no"]] = ("entered", "Entered")
+                    self.status[item["row_no"]] = (
+                        "entered", entered_detail(result["attempts"], "bot"))
                     entered += 1
                 else:
                     self.status[item["row_no"]] = (
-                        "failed", "Failed: " + result["reason"])
+                        "failed", sentence_detail(result["reason"]))
                     self.failed.append({
                         "row_no": item["row_no"], "order_id": order_id,
                         "reason": result["reason"],
                         "total": total_of(item["row"])})
+            for item in self.scored:
+                if self.status[item["row_no"]][0] == "waiting-review":
+                    self.status[item["row_no"]] = (
+                        "waiting-review", "Waiting for your decision")
             seconds = round(time.time() - started, 1)
             self.bot_has_run = True
             self.last_run = {"seconds": seconds,
@@ -258,7 +332,13 @@ class DashboardState:
                 self.rejected.append({
                     "row_no": row_no, "order_id": order_id,
                     "reason": "rejected by human", "total": total_of(item["row"])})
-                self.status[row_no] = ("rejected", "Rejected")
+                first_row = next(
+                    (s["row_no"] for s in self.scored
+                     if s["row_no"] < row_no
+                     and s["row"].get("order_id", "") == order_id), None)
+                detail = ("Duplicate of row %s, not entered" % first_row
+                          if first_row else "Not entered")
+                self.status[row_no] = ("rejected", detail)
                 self._write_audit()
                 return True, "Row %s rejected. It will not be entered." % order_id
             if action == "approve":
@@ -272,10 +352,12 @@ class DashboardState:
                                     attempts=result["attempts"],
                                     reason=result["reason"])
                 if result["status"] == "accepted":
-                    self.status[row_no] = ("entered", "Entered")
+                    self.status[row_no] = (
+                        "entered", entered_detail(result["attempts"], "human"))
                     self._write_audit()
                     return True, "Row %s entered." % order_id
-                self.status[row_no] = ("failed", "Failed: " + result["reason"])
+                self.status[row_no] = (
+                    "failed", sentence_detail(result["reason"]))
                 self.failed.append({"row_no": row_no, "order_id": order_id,
                                     "reason": result["reason"],
                                     "total": total_of(entry)})
@@ -306,8 +388,9 @@ class DashboardState:
                         "reason": ("still below the pass mark after fix "
                                    "(score %s)" % new_score),
                         "total": total_of(fixed_row)})
-                    self.status[row_no] = ("escalated",
-                                           "Blocked, fix was not enough")
+                    self.status[row_no] = (
+                        "escalated",
+                        "Fix was not enough, score %s" % new_score)
                     self._write_audit()
                     return False, ("Row %s is still below the pass mark after "
                                    "the fix (score %s), so it is blocked."
@@ -324,10 +407,12 @@ class DashboardState:
                                     attempts=result["attempts"],
                                     reason=result["reason"])
                 if result["status"] == "accepted":
-                    self.status[row_no] = ("fixed", "Fixed and entered")
+                    self.status[row_no] = (
+                        "fixed", corrected_detail(changed, result["attempts"]))
                     self._write_audit()
                     return True, "Row %s fixed and entered." % order_id
-                self.status[row_no] = ("failed", "Failed: " + result["reason"])
+                self.status[row_no] = (
+                    "failed", sentence_detail(result["reason"]))
                 self.failed.append({"row_no": row_no, "order_id": order_id,
                                     "reason": result["reason"],
                                     "total": total_of(fixed_row)})
@@ -354,29 +439,61 @@ def failed_checks_html(item):
     return '<ul class="reasons">%s</ul>' % lines
 
 
+def status_marker_html(status_key):
+    color = STATUS_INFO[status_key][1]
+    return '<span class="status-marker %s" aria-hidden="true"></span>' % color
+
+
+def status_cell_html(state, row_no):
+    status_key, detail = state.status[row_no]
+    label = STATUS_INFO[status_key][0]
+    detail_html = ('<span class="status-detail">%s</span>' % esc(detail)
+                   if detail else "")
+    return ('<td class="status-cell">%s<span class="status-label">%s</span>%s</td>'
+            % (status_marker_html(status_key), esc(label), detail_html))
+
+
+def render_status_summary(state):
+    counts = {}
+    for status_key, _detail in state.status.values():
+        counts[status_key] = counts.get(status_key, 0) + 1
+    parts = []
+    for status_key in STATUS_SUMMARY_ORDER:
+        count = counts.get(status_key, 0)
+        if not count:
+            continue
+        label = STATUS_INFO[status_key][0]
+        if parts:
+            label = label[0].lower() + label[1:]
+        parts.append('<span class="status-count">%s%s %s</span>' % (
+            status_marker_html(status_key), esc(label), count))
+    return ('<p class="status-summary"><strong>Status now:</strong> %s.</p>'
+            % ", ".join(parts))
+
+
 def render_batch_table(state):
     rows_html = []
     for item in state.scored:
         row = item["row"]
-        status_key, status_label = state.status[item["row_no"]]
         rows_html.append(
             "<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td>"
             "<td class=\"num\">%s</td><td class=\"num\">%s</td>"
             "<td class=\"num\">%s</td><td>%s</td>"
-            "<td><strong>%s</strong><br>%s</td><td>%s</td><td>%s</td></tr>" % (
+            "<td><strong>%s</strong><br>%s</td><td>%s</td>%s</tr>" % (
                 item["row_no"], esc(row.get("order_id", "")),
                 esc(row.get("customer", "") or "(no name)"),
                 esc(row.get("product_code", "")),
                 esc(row.get("qty", "")), esc(row.get("unit_price", "")),
                 esc(row.get("total", "")), esc(row.get("date", "")),
                 item["score"], verdict_stamp(item["decision"]),
-                failed_checks_html(item), esc(status_label)))
+                failed_checks_html(item),
+                status_cell_html(state, item["row_no"])))
     return (
         '<div class="table-wrap"><table>'
         "<tr><th>Row</th><th>Order</th><th>Customer</th><th>Code</th>"
         "<th class=\"num\">Qty</th><th class=\"num\">Price</th>"
         "<th class=\"num\">Total</th><th>Date</th><th>Confidence</th>"
-        "<th>What the checks found</th><th>What happened</th></tr>"
+        "<th>What the checks found</th><th>Status</th></tr>"
         "%s</table></div>" % "".join(rows_html))
 
 
@@ -520,7 +637,7 @@ def render_dashboard(state):
         "<button class=\"btn ghost\" type=\"submit\">Score the batch again</button>"
         "</form></section>"
         "<section><h2>Needs you</h2>%s</section>"
-        "<section><h2>All orders</h2>%s</section>"
+        "<section><h2>All orders</h2>%s%s</section>"
         "<section><h2>Counts</h2>%s</section>"
         "<section><h2>Totals check</h2>%s</section>"
         "<section><h2>What did not go in as filed</h2>%s</section>"
@@ -533,7 +650,8 @@ def render_dashboard(state):
             counts["scored_review"], counts["scored_escalate"],
             counts["executed"], counts["rejected_by_human"],
             flash, state.delay, run_line,
-            render_review_queue(state), render_batch_table(state),
+            render_review_queue(state), render_status_summary(state),
+            render_batch_table(state),
             render_counts(state), render_totals(state),
             render_disagreements(state)))
 
